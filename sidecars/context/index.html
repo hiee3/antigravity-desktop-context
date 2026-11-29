@@ -198,7 +198,7 @@
       `Gemini models quota: ${pct.toFixed(1)}% remaining (${(100 - pct).toFixed(1)}% used)`,
     ];
     if (reset.text) tipParts.push(reset.text);
-    if (fetched) tipParts.push(`Cached at ${fetched} (5m TTL)`);
+    if (fetched) tipParts.push(`Cached at ${fetched} (1m active / 5m idle)`);
     return `<section><h2>Gemini quota <span class="hint">${esc(hint)}</span></h2>
       <div class="quota-card" title="${esc(tipParts.join(' · '))}">
         <div class="quota-top">

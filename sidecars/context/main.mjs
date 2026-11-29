@@ -22,6 +22,7 @@ const CONVERSATIONS = join(GEMINI_DIR, 'antigravity', 'conversations');
 const DATA_DIR = process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR || join(HERE, '.data');
 const CATALOG_PATH = join(DATA_DIR, 'model-catalog.json');
 const CATALOG_TTL_MS = 5 * 60 * 1000;
+const CATALOG_MIN_REFRESH_MS = 60 * 1000;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 const app = new SidecarApp();
@@ -108,9 +109,9 @@ function lsRequest(method, body) {
   });
 }
 
-async function refreshCatalog() {
+async function refreshCatalog(minAgeMs = CATALOG_TTL_MS) {
   if (catalogInFlight) return catalogInFlight;
-  if (Date.now() - catalogFetchedAt < CATALOG_TTL_MS && cachedModels && existsSync(CATALOG_PATH)) return;
+  if (Date.now() - catalogFetchedAt < minAgeMs && cachedModels && existsSync(CATALOG_PATH)) return;
   catalogInFlight = (async () => {
     try {
       const resp = await lsRequest('GetAvailableModels', { metadata: { ideName: 'antigravity', extensionName: 'antigravity' } });
@@ -164,14 +165,17 @@ async function report(conversationId, workspaceUri) {
   if (!existsSync(db)) {
     return { error: 'no-database' };
   }
-  await refreshCatalog();
   const workspace = workspacePath(workspaceUri);
-  const key = [fileStamp(db), fileStamp(`${db}-wal`), workspace, fileStamp(CATALOG_PATH)].join('|');
-  const cached = cache.get(conversationId);
-  if (cached && cached.key === key) {
+  const dbStamp = [fileStamp(db), fileStamp(`${db}-wal`), workspace].join('|');
+  const prev = cache.get(conversationId);
+  const dbChanged = !prev || prev.dbStamp !== dbStamp;
+  await refreshCatalog(dbChanged ? CATALOG_MIN_REFRESH_MS : CATALOG_TTL_MS);
+
+  const key = [dbStamp, fileStamp(CATALOG_PATH)].join('|');
+  if (prev && prev.key === key) {
     return {
-      ...cached.report,
-      gemini_quota: extractGeminiQuota(cachedModels, cached.report.model_id, cachedModelsFetchedAt),
+      ...prev.report,
+      gemini_quota: extractGeminiQuota(cachedModels, prev.report.model_id, cachedModelsFetchedAt),
     };
   }
 
@@ -182,7 +186,7 @@ async function report(conversationId, workspaceUri) {
   const out = await run(cmd, args);
   const parsed = JSON.parse(out);
   const result = { ...parsed, updatedAt: new Date().toISOString() };
-  cache.set(conversationId, { key, report: result });
+  cache.set(conversationId, { dbStamp, key, report: result });
   return {
     ...result,
     gemini_quota: extractGeminiQuota(cachedModels, result.model_id, cachedModelsFetchedAt),
