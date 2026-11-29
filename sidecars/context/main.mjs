@@ -13,6 +13,7 @@ import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Response, SidecarApp } from 'sidecar_sdk';
+import { extractGeminiQuota } from './quota.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const SCRIPT = join(HERE, 'context_report.py');
@@ -20,7 +21,7 @@ const GEMINI_DIR = process.env.ANTIGRAVITY_GEMINI_DIR || join(homedir(), '.gemin
 const CONVERSATIONS = join(GEMINI_DIR, 'antigravity', 'conversations');
 const DATA_DIR = process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR || join(HERE, '.data');
 const CATALOG_PATH = join(DATA_DIR, 'model-catalog.json');
-const CATALOG_TTL_MS = 10 * 60 * 1000;
+const CATALOG_TTL_MS = 5 * 60 * 1000;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 const app = new SidecarApp();
@@ -65,6 +66,9 @@ async function findPython() {
 // --- live model catalog -------------------------------------------------------
 
 let catalogFetchedAt = 0;
+let catalogInFlight = null;
+let cachedModels = null;
+let cachedModelsFetchedAt = '';
 
 function lsRequest(method, body) {
   const addr = (process.env.ANTIGRAVITY_LS_ADDRESS || '').trim();
@@ -105,23 +109,31 @@ function lsRequest(method, body) {
 }
 
 async function refreshCatalog() {
-  if (Date.now() - catalogFetchedAt < CATALOG_TTL_MS && existsSync(CATALOG_PATH)) return;
-  catalogFetchedAt = Date.now();
-  try {
-    const resp = await lsRequest('GetAvailableModels', { metadata: { ideName: 'antigravity', extensionName: 'antigravity' } });
-    const models = resp?.response?.models || resp?.models || {};
-    const catalog = {};
-    for (const [id, m] of Object.entries(models)) {
-      const maxTokens = Number(m?.maxTokens) || 0;
-      if (maxTokens > 0) catalog[id] = { maxTokens, displayName: m.displayName || '' };
+  if (catalogInFlight) return catalogInFlight;
+  if (Date.now() - catalogFetchedAt < CATALOG_TTL_MS && cachedModels && existsSync(CATALOG_PATH)) return;
+  catalogInFlight = (async () => {
+    try {
+      const resp = await lsRequest('GetAvailableModels', { metadata: { ideName: 'antigravity', extensionName: 'antigravity' } });
+      const models = resp?.response?.models || resp?.models || {};
+      cachedModels = models;
+      cachedModelsFetchedAt = new Date().toISOString();
+      const catalog = {};
+      for (const [id, m] of Object.entries(models)) {
+        const maxTokens = Number(m?.maxTokens) || 0;
+        if (maxTokens > 0) catalog[id] = { maxTokens, displayName: m.displayName || '' };
+      }
+      if (Object.keys(catalog).length) {
+        mkdirSync(DATA_DIR, { recursive: true });
+        writeFileSync(CATALOG_PATH, JSON.stringify(catalog));
+      }
+    } catch (err) {
+      console.error('[context] model catalog unavailable, using built-in limits:', err.message);
+    } finally {
+      catalogFetchedAt = Date.now();
+      catalogInFlight = null;
     }
-    if (Object.keys(catalog).length) {
-      mkdirSync(DATA_DIR, { recursive: true });
-      writeFileSync(CATALOG_PATH, JSON.stringify(catalog));
-    }
-  } catch (err) {
-    console.error('[context] model catalog unavailable, using built-in limits:', err.message);
-  }
+  })();
+  return catalogInFlight;
 }
 
 // --- report -------------------------------------------------------------------
@@ -156,16 +168,25 @@ async function report(conversationId, workspaceUri) {
   const workspace = workspacePath(workspaceUri);
   const key = [fileStamp(db), fileStamp(`${db}-wal`), workspace, fileStamp(CATALOG_PATH)].join('|');
   const cached = cache.get(conversationId);
-  if (cached && cached.key === key) return cached.report;
+  if (cached && cached.key === key) {
+    return {
+      ...cached.report,
+      gemini_quota: extractGeminiQuota(cachedModels, cached.report.model_id, cachedModelsFetchedAt),
+    };
+  }
 
   const { cmd, pre } = await findPython();
   const args = [...pre, SCRIPT, '--db', db, '--json'];
   if (existsSync(CATALOG_PATH)) args.push('--model-catalog', CATALOG_PATH);
   if (workspace) args.push('--workspace', workspace);
   const out = await run(cmd, args);
-  const result = { ...JSON.parse(out), updatedAt: new Date().toISOString() };
+  const parsed = JSON.parse(out);
+  const result = { ...parsed, updatedAt: new Date().toISOString() };
   cache.set(conversationId, { key, report: result });
-  return result;
+  return {
+    ...result,
+    gemini_quota: extractGeminiQuota(cachedModels, result.model_id, cachedModelsFetchedAt),
+  };
 }
 
 app.page('/', () => new Response(readFileSync(join(HERE, 'index.html'), 'utf8'), { contentType: 'text/html' }));

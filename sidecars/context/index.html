@@ -88,6 +88,11 @@
   .tel-val { font-size: 16px; font-weight: 600; line-height: 1.25; }
   .tel-unit { font-size: 11.5px; font-weight: 400; color: var(--dim); margin-left: 2px; }
   .tel-sub { font-size: 11px; color: var(--dim); margin-top: 3px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .quota-card { border: 1px solid var(--line); border-radius: 8px; padding: 8px 10px; }
+  .quota-top { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; }
+  .quota-reset { font-size: 11px; color: var(--dim); white-space: nowrap; }
+  .quota-bar { height: 5px; border-radius: 999px; background: var(--empty); overflow: hidden; margin-top: 6px; }
+  .quota-fill { height: 100%; border-radius: 999px; }
 
   .empty { margin: 48px 8px; text-align: center; color: var(--dim); }
   footer { margin-top: 16px; font-size: 11px; color: var(--dim); display: flex; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
@@ -156,6 +161,52 @@
       <div class="group">${conv.map((c) => categoryRow(c, limit)).join('')}</div>
       ${rest.length ? `<div class="group">${rest.map((c) => categoryRow(c, limit)).join('')}</div>` : ''}
       <div class="group">${free}</div>${buffer}</section>`;
+  }
+
+  function fmtReset(iso) {
+    if (!iso) return { text: '', isWeekly: false, clock: '' };
+    const ts = Date.parse(iso);
+    if (!Number.isFinite(ts)) return { text: '', isWeekly: false, clock: '' };
+    const diffMs = ts - Date.now();
+    const dt = new Date(ts);
+    const clock = dt.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+    if (diffMs <= 0) return { text: 'Resetting…', isWeekly: false, clock };
+    const totalMin = Math.ceil(diffMs / 60000);
+    const isWeekly = diffMs > 6 * 3600 * 1000;
+    if (totalMin >= 24 * 60) {
+      const d = Math.floor(totalMin / (24 * 60));
+      const h = Math.floor((totalMin % (24 * 60)) / 60);
+      return { text: `Resets in ${d}d ${h}h`, isWeekly, clock };
+    }
+    const h = Math.floor(totalMin / 60);
+    const m = totalMin % 60;
+    const dur = h > 0 ? `${h}h ${m}m` : `${m}m`;
+    return { text: `Resets in ${dur} (${clock})`, isWeekly, clock };
+  }
+
+  function geminiQuota(r) {
+    const q = r.gemini_quota;
+    if (!q || q.remaining_pct == null) return '';
+    const pct = Math.max(0, Math.min(100, Number(q.remaining_pct)));
+    const reset = fmtReset(q.reset_time);
+    const color = pct > 50 ? '#81c995' : (pct > 20 ? '#f9ab00' : '#f28b82');
+    const hint = reset.isWeekly ? 'weekly cooldown' : '5h limit';
+    const fetched = q.fetched_at
+      ? new Date(q.fetched_at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+      : '';
+    const tipParts = [
+      `Gemini models quota: ${pct.toFixed(1)}% remaining (${(100 - pct).toFixed(1)}% used)`,
+    ];
+    if (reset.text) tipParts.push(reset.text);
+    if (fetched) tipParts.push(`Cached at ${fetched} (5m TTL)`);
+    return `<section><h2>Gemini quota <span class="hint">${esc(hint)}</span></h2>
+      <div class="quota-card" title="${esc(tipParts.join(' · '))}">
+        <div class="quota-top">
+          <div class="tel-val num">${pct.toFixed(1)}%<span class="tel-unit">left</span></div>
+          ${reset.text ? `<span class="quota-reset num">${esc(reset.text)}</span>` : ''}
+        </div>
+        <div class="quota-bar"><div class="quota-fill" style="width:${pct.toFixed(1)}%;background:${color}"></div></div>
+      </div></section>`;
   }
 
   function telemetry(r) {
@@ -232,6 +283,7 @@
         ${limit ? `<span class="pct num">${r.used_pct.toFixed(1)}%</span>` : ''}
       </div>
       ${grid(r)}
+      ${geminiQuota(r)}
       ${telemetry(r)}
       ${categories(r)}
       ${checkpoints(r)}
@@ -275,7 +327,8 @@
       if (data.error === 'no-conversation') return showMessage('Open a conversation to see its context usage.');
       if (data.error === 'no-database') return showMessage('This conversation has no saved data yet. Send a message first.');
       if (data.error) return showMessage(`Couldn't read this conversation: ${data.message || data.error}`);
-      const json = JSON.stringify(data);
+      const minuteTick = data.gemini_quota && data.gemini_quota.reset_time ? Math.floor(Date.now() / 60000) : 0;
+      const json = `${minuteTick}|${JSON.stringify(data)}`;
       if (json === lastJson) return;
       lastJson = json;
       report = data;
