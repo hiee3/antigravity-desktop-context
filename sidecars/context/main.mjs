@@ -28,8 +28,8 @@ const app = new SidecarApp();
 // --- python -------------------------------------------------------------------
 
 const PYTHON_CANDIDATES = process.platform === 'win32'
-  ? [['python', []], ['py', ['-3']], ['python3', []]]
-  : [['python3', []], ['python', []]];
+  ? [['python', []], ['py', ['-3']], ['python3', []], ['uv', ['run', '--no-project', 'python']]]
+  : [['python3', []], ['python', []], ['uv', ['run', '--no-project', 'python']]];
 let python = null;
 
 function run(cmd, args, timeout = 20000) {
@@ -45,7 +45,12 @@ function run(cmd, args, timeout = 20000) {
 
 async function findPython() {
   if (python) return python;
-  for (const [cmd, pre] of PYTHON_CANDIDATES) {
+  const candidates = [...PYTHON_CANDIDATES];
+  try {
+    const uvPy = (await run('uv', ['python', 'find'], 5000)).trim().split(/\r?\n/)[0]?.trim();
+    if (uvPy) candidates.splice(candidates.length - 1, 0, [uvPy, []]);
+  } catch { /* uv not available or no managed Python found */ }
+  for (const [cmd, pre] of candidates) {
     try {
       const out = await run(cmd, [...pre, '--version'], 5000);
       if (/^Python 3\./.test(out.trim())) {
@@ -54,7 +59,7 @@ async function findPython() {
       }
     } catch { /* try the next candidate */ }
   }
-  throw new Error('Python 3 not found. Install it from python.org and restart Antigravity.');
+  throw new Error('Python 3 not found. Install it from python.org or uv and restart Antigravity.');
 }
 
 // --- live model catalog -------------------------------------------------------
