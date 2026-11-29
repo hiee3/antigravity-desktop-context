@@ -61,6 +61,11 @@
   .grid { display: grid; grid-template-columns: repeat(20, 1fr); gap: 4px; max-width: 320px; margin-bottom: 4px; }
   .dot { aspect-ratio: 1; border-radius: 50%; background: var(--empty); }
   .legend { font-size: 11px; color: var(--dim); margin-bottom: 4px; }
+  .budget { margin-top: 8px; }
+  .budget-top { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; font-size: 11.5px; color: var(--dim); }
+  .budget-top .pct { font-weight: 600; }
+  .budget-bar { height: 4px; border-radius: 999px; background: var(--empty); overflow: hidden; margin-top: 4px; }
+  .budget-fill { height: 100%; border-radius: 999px; }
 
   /* sections */
   section { border-top: 1px solid var(--line); margin-top: 14px; padding-top: 10px; }
@@ -93,6 +98,14 @@
   .quota-reset { font-size: 11px; color: var(--dim); white-space: nowrap; }
   .quota-bar { height: 5px; border-radius: 999px; background: var(--empty); overflow: hidden; margin-top: 6px; }
   .quota-fill { height: 100%; border-radius: 999px; }
+  .quota-head-right { display: inline-flex; align-items: center; gap: 6px; }
+  .mini-btn { font-size: 10.5px; padding: 1px 6px; border-radius: 5px; line-height: 1.4; }
+  .mini-btn:disabled { opacity: .55; cursor: default; border-color: var(--line); color: var(--dim); }
+  .sec-toggle { width: 100%; border: 0; padding: 0; margin: 0 0 6px; background: transparent; display: flex; align-items: center; justify-content: space-between; color: var(--dim); font-size: 11px; font-weight: 600; text-transform: uppercase; letter-spacing: .06em; cursor: pointer; text-align: left; }
+  .sec-toggle:hover { color: var(--fg); border-color: transparent; }
+  .sec-toggle .hint { text-transform: none; letter-spacing: 0; font-weight: 400; color: var(--dim); }
+  .sec-toggle .caret { display: inline-block; width: 10px; margin-right: 4px; }
+  .sec-collapsed .sec-toggle { margin-bottom: 0; }
 
   .empty { margin: 48px 8px; text-align: center; color: var(--dim); }
   footer { margin-top: 16px; font-size: 11px; color: var(--dim); display: flex; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
@@ -114,6 +127,8 @@
   let workspace = '';
   let report = null;
   let lastJson = '';
+  let quotaRefreshing = false;
+  const collapsedSections = new Set(['skill_files', 'system_files']);
 
   const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 
@@ -138,6 +153,25 @@
       dots += (i === 5 ? '<span class="dot"></span>' : `<span class="dot" style="background:${SEGMENT_COLORS[i]}"></span>`).repeat(n);
     });
     return `<div class="grid" title="Each dot is 1% of the context window">${dots}</div>`;
+  }
+
+  function compactionBudget(r) {
+    const budget = Number(r.request_budget_tokens) || 0;
+    const limit = Number(r.limit_tokens) || 0;
+    if (!budget || (limit && budget >= limit)) return '';
+    const used = Number(r.used_tokens) || 0;
+    const rawPct = (used / budget) * 100;
+    const pct = Math.min(100, Math.max(0, rawPct));
+    const color = rawPct >= 90 ? '#f28b82' : (rawPct >= 70 ? '#f9ab00' : 'var(--c-agent)');
+    const pctStyle = rawPct >= 70 ? ` style="color:${color}"` : '';
+    const tip = `Dynamic request budget for ${r.model}: ${fmtTok(used)} / ${fmtTok(budget)} tokens (${rawPct.toFixed(1)}%). Antigravity compacts older history around this threshold even when the native window is ${limit ? fmtTok(limit) : 'larger'}.`;
+    return `<div class="budget" title="${esc(tip)}">
+      <div class="budget-top">
+        <span>Auto-compact · <span class="num">${fmtTok(used)} / ${fmtTok(budget)}</span></span>
+        <span class="pct num"${pctStyle}>${rawPct.toFixed(1)}%</span>
+      </div>
+      <div class="budget-bar"><div class="budget-fill" style="width:${pct.toFixed(1)}%;background:${color}"></div></div>
+    </div>`;
   }
 
   function categoryRow(c, limit) {
@@ -184,6 +218,32 @@
     return { text: `Resets in ${dur} (${clock})`, isWeekly, clock };
   }
 
+  function quotaCooldownRemaining(q) {
+    if (!q || !q.next_refresh_at) return 0;
+    const ts = Date.parse(q.next_refresh_at);
+    if (!Number.isFinite(ts)) return 0;
+    return Math.max(0, Math.ceil((ts - Date.now()) / 1000));
+  }
+
+  function updateQuotaRefreshButton() {
+    const btn = document.getElementById('refresh-quota');
+    if (!btn || !report || !report.gemini_quota) return;
+    const rem = quotaCooldownRemaining(report.gemini_quota);
+    if (quotaRefreshing) {
+      btn.disabled = true;
+      btn.textContent = '…';
+      btn.title = 'Refreshing Gemini quota…';
+    } else if (rem > 0) {
+      btn.disabled = true;
+      btn.textContent = `${rem}s`;
+      btn.title = `Cooldown: available in ${rem}s (1 min minimum interval)`;
+    } else {
+      btn.disabled = false;
+      btn.textContent = 'Refresh';
+      btn.title = 'Refresh Gemini 5h quota now (1 min cooldown)';
+    }
+  }
+
   function geminiQuota(r) {
     const q = r.gemini_quota;
     if (!q || q.remaining_pct == null) return '';
@@ -191,6 +251,9 @@
     const reset = fmtReset(q.reset_time);
     const color = pct > 50 ? '#81c995' : (pct > 20 ? '#f9ab00' : '#f28b82');
     const hint = reset.isWeekly ? 'weekly cooldown' : '5h limit';
+    const rem = quotaCooldownRemaining(q);
+    const btnLabel = quotaRefreshing ? '…' : (rem > 0 ? `${rem}s` : 'Refresh');
+    const btnDisabled = (quotaRefreshing || rem > 0) ? ' disabled' : '';
     const fetched = q.fetched_at
       ? new Date(q.fetched_at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
       : '';
@@ -199,7 +262,7 @@
     ];
     if (reset.text) tipParts.push(reset.text);
     if (fetched) tipParts.push(`Cached at ${fetched} (1m active / 5m idle)`);
-    return `<section><h2>Gemini quota <span class="hint">${esc(hint)}</span></h2>
+    return `<section><h2>Gemini quota <span class="quota-head-right"><span class="hint">${esc(hint)}</span><button id="refresh-quota" class="mini-btn"${btnDisabled}>${esc(btnLabel)}</button></span></h2>
       <div class="quota-card" title="${esc(tipParts.join(' · '))}">
         <div class="quota-top">
           <div class="tel-val num">${pct.toFixed(1)}%<span class="tel-unit">left</span></div>
@@ -260,14 +323,20 @@
     return { name, dir };
   }
 
-  function files(title, hint, items) {
+  function files(key, title, hint, items) {
     if (!items || !items.length) return '';
-    const rows = items.map((f) => {
+    const isCollapsed = collapsedSections.has(key);
+    const rows = isCollapsed ? '' : items.map((f) => {
       const { name, dir } = splitPath(f.path);
       return `<li title="${esc(f.path)}"><span class="name">${esc(name)}<span class="dir">‎${esc(dir)}</span></span>`
         + `<span class="tok num">${f.tokens > 0 ? fmtTok(f.tokens) : ''}</span></li>`;
     }).join('');
-    return `<section><h2>${title} <span class="hint">${hint}</span></h2><ul class="files">${rows}</ul></section>`;
+    const caret = isCollapsed ? '▸' : '▾';
+    return `<section class="${isCollapsed ? 'sec-collapsed' : ''}">
+      <button type="button" class="sec-toggle" data-toggle="${esc(key)}" aria-expanded="${!isCollapsed}">
+        <span><span class="caret">${caret}</span>${esc(title)}</span>
+        <span class="hint">${esc(hint)} · ${items.length}</span>
+      </button>${isCollapsed ? '' : `<ul class="files">${rows}</ul>`}</section>`;
   }
 
   function render(r) {
@@ -283,16 +352,30 @@
         ${limit ? `<span class="pct num">${r.used_pct.toFixed(1)}%</span>` : ''}
       </div>
       ${grid(r)}
+      ${compactionBudget(r)}
       ${geminiQuota(r)}
       ${telemetry(r)}
       ${categories(r)}
       ${checkpoints(r)}
-      ${files('Knowledge files', '/rules', r.knowledge_files)}
-      ${files('Artifact files', '/artifact', r.artifact_files)}
-      ${files('Skill files', '/skill', r.skill_files)}
-      ${files('System files', 'auto-loaded', r.system_files)}
+      ${files('knowledge_files', 'Knowledge files', '/rules', r.knowledge_files)}
+      ${files('artifact_files', 'Artifact files', '/artifact', r.artifact_files)}
+      ${files('skill_files', 'Skill files', '/skill', r.skill_files)}
+      ${files('system_files', 'System files', 'auto-loaded', r.system_files)}
       <footer><span>Related: /artifact · /skill · /rewind</span><span>Updated ${esc(new Date(r.updatedAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }))}</span></footer>`;
     document.getElementById('copy').addEventListener('click', copy);
+    const refreshBtn = document.getElementById('refresh-quota');
+    if (refreshBtn) {
+      updateQuotaRefreshButton();
+      refreshBtn.addEventListener('click', () => refresh(true));
+    }
+    main.querySelectorAll('.sec-toggle').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const key = btn.dataset.toggle;
+        if (collapsedSections.has(key)) collapsedSections.delete(key);
+        else collapsedSections.add(key);
+        if (report) render(report);
+      });
+    });
   }
 
   function showMessage(text) {
@@ -318,10 +401,15 @@
     setTimeout(() => { btn.textContent = 'Copy as text'; }, 1500);
   }
 
-  async function refresh() {
-    if (document.hidden) return;
+  async function refresh(forceQuota = false) {
+    if (document.hidden && !forceQuota) return;
+    if (forceQuota) {
+      quotaRefreshing = true;
+      updateQuotaRefreshButton();
+    }
     try {
       const qs = new URLSearchParams({ conversationId, workspace });
+      if (forceQuota) qs.set('refreshQuota', '1');
       const res = await doFetch(`/api/report?${qs}`);
       const data = await res.json();
       if (data.error === 'no-conversation') return showMessage('Open a conversation to see its context usage.');
@@ -329,28 +417,37 @@
       if (data.error) return showMessage(`Couldn't read this conversation: ${data.message || data.error}`);
       const minuteTick = data.gemini_quota && data.gemini_quota.reset_time ? Math.floor(Date.now() / 60000) : 0;
       const json = `${minuteTick}|${JSON.stringify(data)}`;
-      if (json === lastJson) return;
+      if (json === lastJson) {
+        updateQuotaRefreshButton();
+        return;
+      }
       lastJson = json;
       report = data;
       render(data);
     } catch {
       const dot = document.querySelector('.live');
       if (dot) dot.classList.remove('on');
+    } finally {
+      if (forceQuota) {
+        quotaRefreshing = false;
+        updateQuotaRefreshButton();
+      }
     }
   }
 
-  document.addEventListener('visibilitychange', refresh);
+  document.addEventListener('visibilitychange', () => refresh(false));
 
   async function start() {
     if (window.sidecar && window.sidecar.getWorkspaceUris) {
       const uris = await window.sidecar.getWorkspaceUris();
       workspace = uris[0] || '';
       window.sidecar.onWorkspaceChange((next) => {
-        if ((next[0] || '') !== workspace) { workspace = next[0] || ''; lastJson = ''; refresh(); }
+        if ((next[0] || '') !== workspace) { workspace = next[0] || ''; lastJson = ''; refresh(false); }
       });
     }
-    refresh();
-    setInterval(refresh, POLL_MS);
+    refresh(false);
+    setInterval(() => refresh(false), POLL_MS);
+    setInterval(updateQuotaRefreshButton, 1000);
   }
   start();
 })();

@@ -157,7 +157,18 @@ function fileStamp(path) {
   }
 }
 
-async function report(conversationId, workspaceUri) {
+function buildGeminiQuota(modelId) {
+  const q = extractGeminiQuota(cachedModels, modelId, cachedModelsFetchedAt);
+  if (!q) return null;
+  const nextRefreshMs = catalogFetchedAt > 0 ? catalogFetchedAt + CATALOG_MIN_REFRESH_MS : 0;
+  return {
+    ...q,
+    cooldown_s: CATALOG_MIN_REFRESH_MS / 1000,
+    next_refresh_at: nextRefreshMs ? new Date(nextRefreshMs).toISOString() : null,
+  };
+}
+
+async function report(conversationId, workspaceUri, forceQuotaRefresh = false) {
   if (!UUID.test(conversationId || '')) {
     return { error: 'no-conversation' };
   }
@@ -169,13 +180,13 @@ async function report(conversationId, workspaceUri) {
   const dbStamp = [fileStamp(db), fileStamp(`${db}-wal`), workspace].join('|');
   const prev = cache.get(conversationId);
   const dbChanged = !prev || prev.dbStamp !== dbStamp;
-  await refreshCatalog(dbChanged ? CATALOG_MIN_REFRESH_MS : CATALOG_TTL_MS);
+  await refreshCatalog((dbChanged || forceQuotaRefresh) ? CATALOG_MIN_REFRESH_MS : CATALOG_TTL_MS);
 
   const key = [dbStamp, fileStamp(CATALOG_PATH)].join('|');
   if (prev && prev.key === key) {
     return {
       ...prev.report,
-      gemini_quota: extractGeminiQuota(cachedModels, prev.report.model_id, cachedModelsFetchedAt),
+      gemini_quota: buildGeminiQuota(prev.report.model_id),
     };
   }
 
@@ -189,7 +200,7 @@ async function report(conversationId, workspaceUri) {
   cache.set(conversationId, { dbStamp, key, report: result });
   return {
     ...result,
-    gemini_quota: extractGeminiQuota(cachedModels, result.model_id, cachedModelsFetchedAt),
+    gemini_quota: buildGeminiQuota(result.model_id),
   };
 }
 
@@ -197,7 +208,8 @@ app.page('/', () => new Response(readFileSync(join(HERE, 'index.html'), 'utf8'),
 
 app.api('/api/report', async (data) => {
   try {
-    return await report(data.conversationId, data.workspace);
+    const forceQuotaRefresh = data.refreshQuota === '1' || data.refreshQuota === 'true';
+    return await report(data.conversationId, data.workspace, forceQuotaRefresh);
   } catch (err) {
     return { error: 'failed', message: err.message };
   }
